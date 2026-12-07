@@ -1,0 +1,393 @@
+-- Remote Spy GUI (อ่านอย่างเดียว) — ดักการเรียก FireServer / InvokeServer ที่เกมส่งเอง
+-- ไม่แก้อาร์กิวเมนต์ ไม่บล็อก ไม่ส่ง remote เพิ่ม แค่จดและแสดงในหน้าต่าง
+-- ปุ่ม: เปิด/หยุด · ล้าง · คัดลอกทั้งหมด · บันทึกไฟล์ · ช่องกรองชื่อ
+--       แตะบรรทัดเพื่อดูรายละเอียด → ซ่อน remote นี้ / คัดลอกบรรทัด / ล้างรายการซ่อน
+-- ไฟล์ที่บันทึก: RemoteSpy_<UserId>.txt  |  หยุดสคริปต์: ปุ่ม X หรือ getgenv().SpyStop()
+
+if getgenv().SpyStop then pcall(getgenv().SpyStop) end
+
+local cfg = getgenv().SpyConfig or {}
+local MAX_DEPTH = cfg.MaxDepth or 4
+local DEDUP_SEC = cfg.DedupSeconds or 0.5
+local MAX_KEEP = cfg.MaxKeep or 1500   -- เก็บในหน่วยความจำสูงสุดกี่รายการ
+local MAX_SHOW = 80                    -- แสดงในหน้าต่างล่าสุดกี่รายการ
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+local FILE = "RemoteSpy_" .. tostring(lp and lp.UserId or 0) .. ".txt"
+
+local ignoreSet = {}
+for _, n in ipairs(cfg.Ignore or {}) do ignoreSet[n] = true end
+
+local entries = {}      -- { t, name, method, args, path, count }
+local running = true    -- สวิตช์ เปิด/หยุด จด
+local stopped = false   -- ปิดสคริปต์ทั้งหมด
+local filterText = ""
+local selected = nil
+local dirty = true
+
+---------------------------------------------------------------- serialize
+local function ser(v, depth, seen)
+	local t = typeof(v)
+	if t == "string" then
+		return string.format("%q", v)
+	elseif t == "number" or t == "boolean" or t == "nil" then
+		return tostring(v)
+	elseif t == "Instance" then
+		local ok, name = pcall(function() return v:GetFullName() end)
+		return "<" .. v.ClassName .. " " .. (ok and name or "?") .. ">"
+	elseif t == "Vector3" or t == "Vector2" or t == "Color3" or t == "UDim2" or t == "UDim" or t == "CFrame" then
+		return t .. "(" .. tostring(v) .. ")"
+	elseif t == "EnumItem" then
+		return tostring(v)
+	elseif t == "table" then
+		if seen[v] then return "<cycle>" end
+		if depth >= MAX_DEPTH then return "{...}" end
+		seen[v] = true
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n = n + 1
+			if n > 40 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			parts[#parts + 1] = "[" .. ser(k, depth + 1, seen) .. "]=" .. ser(val, depth + 1, seen)
+		end
+		seen[v] = nil
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return "<" .. t .. ">"
+end
+
+local function lineOf(e)
+	local s = string.format("%s  %s:%s(%s)", e.t, e.name, e.method, e.args)
+	if e.count > 1 then s = s .. "   x" .. e.count end
+	return s
+end
+
+local function fullLine(e)
+	return lineOf(e) .. "   -- " .. e.path
+end
+
+---------------------------------------------------------------- logging
+local lastE, lastClock = nil, 0
+
+local function log(remote, method, packed, n)
+	if stopped or not running then return end
+	local name = remote.Name
+	if ignoreSet[name] then return end
+	local parts = {}
+	for i = 1, n do parts[i] = ser(packed[i], 0, {}) end
+	local argStr = table.concat(parts, ", ")
+	local now = os.clock()
+	if lastE and lastE.name == name and lastE.method == method and lastE.args == argStr and now - lastClock < DEDUP_SEC then
+		lastE.count = lastE.count + 1
+		lastClock = now
+		dirty = true
+		return
+	end
+	local ok, path = pcall(function() return remote:GetFullName() end)
+	local e = { t = os.date("%H:%M:%S"), name = name, method = method, args = argStr, path = ok and path or "?", count = 1 }
+	entries[#entries + 1] = e
+	if #entries > MAX_KEEP then table.remove(entries, 1) end
+	lastE, lastClock = e, now
+	dirty = true
+end
+
+local oldNamecall
+local SKIP = {}  -- ชื่อ remote ที่ "ไม่แตะเลย" (ปล่อยผ่านตรง ๆ) เช่น {"CastLine"}
+for _, n in ipairs(cfg.SkipInvoke or {}) do SKIP[n] = true end
+
+-- บน Delta build นี้ hook ที่นั่งทับ InvokeServer กินค่า yield ของ CastLine → เบ็ดไม่สปอว์น
+-- default จึง "ไม่แตะ InvokeServer เลย" ปล่อยผ่านตรงๆ — เบ็ดไปชัวร์, log เฉพาะ FireServer
+-- อยากดัก InvokeServer ด้วย (ตอนไม่ได้ตกปลา) ตั้ง getgenv().SpyConfig.SpyInvoke = true
+local SPY_INVOKE = cfg.SpyInvoke == true
+local function hookFn(self, ...)
+	-- ห่อทุกการอ่าน self ไว้ใน pcall — error ในนี้ต้องไม่ล้ม namecall เดิม
+	if not checkcaller() then
+		local ok, method = pcall(getnamecallmethod)
+		if ok and (method == "FireServer" or (method == "InvokeServer" and SPY_INVOKE)) then
+			local okn, name = pcall(function() return self.Name end)
+			if okn and not SKIP[name] then
+				local okc, cls = pcall(function() return self.ClassName end)
+				if okc and (cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent") then
+					pcall(log, self, method, { ... }, select("#", ...))
+				end
+			end
+		end
+	end
+	return oldNamecall(self, ...) -- tail call: ไม่แตะค่าตอบกลับ, yield ทะลุได้ (Lua ธรรมดา)
+end
+-- ไม่ครอบ newcclosure เป็น default: Lua ธรรมดา tail-call รักษา yield ได้ดีสุด
+if cfg.UseNewcclosure == true then hookFn = newcclosure(hookFn) end
+oldNamecall = hookmetamethod(game, "__namecall", hookFn)
+
+---------------------------------------------------------------- GUI
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+local guiParent
+do
+	local ok, h = pcall(function() return gethui and gethui() end)
+	if ok and h then
+		guiParent = h
+	else
+		local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+		guiParent = ok2 and cg or lp:WaitForChild("PlayerGui")
+	end
+end
+
+local sg = mk("ScreenGui", { Name = "RemoteSpyGui", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, guiParent)
+
+local win = mk("Frame", {
+	Size = UDim2.new(0, 340, 0, 430), Position = UDim2.new(0.5, -170, 0.08, 0),
+	BackgroundColor3 = Color3.fromRGB(24, 24, 28), BorderSizePixel = 0,
+}, sg)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
+
+local title = mk("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(40, 40, 48), BorderSizePixel = 0,
+	Text = "  Remote Spy", TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left,
+	Font = Enum.Font.SourceSansBold, TextSize = 16,
+}, win)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, title)
+
+local function btn(text, x, y, w, h, color, parent)
+	local b = mk("TextButton", {
+		Size = UDim2.new(0, w, 0, h), Position = UDim2.new(0, x, 0, y),
+		BackgroundColor3 = color or Color3.fromRGB(60, 60, 72), BorderSizePixel = 0,
+		Text = text, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.SourceSansBold, TextSize = 14,
+		AutoButtonColor = true,
+	}, parent or win)
+	mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+	return b
+end
+
+local closeB = btn("X", 306, 3, 28, 24, Color3.fromRGB(170, 50, 50), win)
+local minB = btn("_", 274, 3, 28, 24, nil, win)
+
+local body = mk("Frame", { Size = UDim2.new(1, 0, 1, -30), Position = UDim2.new(0, 0, 0, 30), BackgroundTransparency = 1 }, win)
+
+local ON_COLOR, OFF_COLOR = Color3.fromRGB(40, 140, 70), Color3.fromRGB(150, 110, 30)
+local toggleB = btn("● จดอยู่", 6, 6, 80, 28, ON_COLOR, body)
+local clearB = btn("ล้าง", 90, 6, 60, 28, nil, body)
+local copyAllB = btn("คัดลอกทั้งหมด", 154, 6, 100, 28, nil, body)
+local saveB = btn("บันทึกไฟล์", 258, 6, 76, 28, nil, body)
+
+local filterBox = mk("TextBox", {
+	Size = UDim2.new(1, -12, 0, 26), Position = UDim2.new(0, 6, 0, 40),
+	BackgroundColor3 = Color3.fromRGB(38, 38, 46), BorderSizePixel = 0,
+	PlaceholderText = "กรองตามชื่อ remote...", Text = "", TextColor3 = Color3.new(1, 1, 1),
+	PlaceholderColor3 = Color3.fromRGB(140, 140, 150), Font = Enum.Font.SourceSans, TextSize = 14,
+	ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left,
+}, body)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, filterBox)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8) }, filterBox)
+
+local statusL = mk("TextLabel", {
+	Size = UDim2.new(1, -12, 0, 16), Position = UDim2.new(0, 6, 0, 68), BackgroundTransparency = 1,
+	Text = "", TextColor3 = Color3.fromRGB(160, 160, 170), Font = Enum.Font.SourceSans, TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, body)
+
+local list = mk("ScrollingFrame", {
+	Size = UDim2.new(1, -12, 0, 190), Position = UDim2.new(0, 6, 0, 86),
+	BackgroundColor3 = Color3.fromRGB(18, 18, 22), BorderSizePixel = 0,
+	ScrollBarThickness = 6, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, body)
+mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 1) }, list)
+
+local detail = mk("TextBox", {
+	Size = UDim2.new(1, -12, 0, 76), Position = UDim2.new(0, 6, 0, 282),
+	BackgroundColor3 = Color3.fromRGB(30, 30, 38), BorderSizePixel = 0,
+	Text = "แตะบรรทัดด้านบนเพื่อดูรายละเอียด", TextColor3 = Color3.fromRGB(220, 220, 230),
+	Font = Enum.Font.Code, TextSize = 12, TextWrapped = true, MultiLine = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	TextEditable = false, ClearTextOnFocus = false,
+}, body)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, detail)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingTop = UDim.new(0, 4), PaddingRight = UDim.new(0, 6) }, detail)
+
+local hideB = btn("ซ่อน remote นี้", 6, 364, 108, 28, nil, body)
+local copyLineB = btn("คัดลอกบรรทัด", 118, 364, 108, 28, nil, body)
+local unhideB = btn("ล้างรายการซ่อน", 230, 364, 104, 28, nil, body)
+
+---------------------------------------------------------------- helpers
+local function matches(e)
+	if filterText == "" then return true end
+	return string.find(string.lower(e.name), filterText, 1, true) ~= nil
+end
+
+local function allText()
+	local out = {}
+	for _, e in ipairs(entries) do out[#out + 1] = fullLine(e) end
+	return table.concat(out, "\n")
+end
+
+local function flash(msg)
+	statusL.Text = msg
+end
+
+local lastCopyClock = 0
+local function copy(text, okMsg)
+	local now = os.clock()
+	if now - lastCopyClock < 0.3 then return end   -- กันกดรัว → ไม่ยิง setclipboard ซ้ำ
+	lastCopyClock = now
+	if setclipboard then
+		pcall(setclipboard, text)
+		flash(okMsg)
+	else
+		flash("executor นี้ไม่มี setclipboard — ใช้ปุ่ม 'บันทึกไฟล์' แทน")
+	end
+end
+
+local function ignoredCount()
+	local n = 0
+	for _ in pairs(ignoreSet) do n = n + 1 end
+	return n
+end
+
+---------------------------------------------------------------- buttons
+toggleB.MouseButton1Click:Connect(function()
+	running = not running
+	toggleB.Text = running and "● จดอยู่" or "|| หยุดจด"
+	toggleB.BackgroundColor3 = running and ON_COLOR or OFF_COLOR
+	dirty = true
+end)
+
+clearB.MouseButton1Click:Connect(function()
+	entries = {}
+	lastE = nil
+	selected = nil
+	detail.Text = "ล้างแล้ว"
+	dirty = true
+end)
+
+copyAllB.MouseButton1Click:Connect(function()
+	copy(allText(), "คัดลอกแล้ว " .. #entries .. " รายการ")
+end)
+
+saveB.MouseButton1Click:Connect(function()
+	local ok = pcall(function() writefile(FILE, "-- Remote Spy " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n" .. allText() .. "\n") end)
+	flash(ok and ("บันทึกแล้ว → " .. FILE) or "บันทึกไฟล์ไม่สำเร็จ (executor ไม่รองรับ writefile?)")
+end)
+
+filterBox:GetPropertyChangedSignal("Text"):Connect(function()
+	filterText = string.lower(filterBox.Text)
+	dirty = true
+end)
+
+hideB.MouseButton1Click:Connect(function()
+	if selected then
+		ignoreSet[selected.name] = true
+		flash("ซ่อน " .. selected.name .. " แล้ว (จะไม่จดอีก)")
+		dirty = true
+	else
+		flash("เลือกบรรทัดก่อน")
+	end
+end)
+
+copyLineB.MouseButton1Click:Connect(function()
+	if selected then
+		copy(fullLine(selected), "คัดลอกบรรทัดแล้ว")
+	else
+		flash("เลือกบรรทัดก่อน")
+	end
+end)
+
+unhideB.MouseButton1Click:Connect(function()
+	ignoreSet = {}
+	flash("ล้างรายการซ่อนแล้ว")
+	dirty = true
+end)
+
+local minimized = false
+minB.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	win.Size = minimized and UDim2.new(0, 340, 0, 30) or UDim2.new(0, 340, 0, 430)
+end)
+
+---------------------------------------------------------------- drag (เมาส์ + นิ้ว)
+do
+	local dragging, startPos, startInput
+	title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			startPos = win.Position
+			startInput = input.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+end
+
+---------------------------------------------------------------- refresh
+local function rebuild()
+	for _, c in ipairs(list:GetChildren()) do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	local shown = {}
+	for i = #entries, 1, -1 do
+		local e = entries[i]
+		if matches(e) and not ignoreSet[e.name] then
+			shown[#shown + 1] = e
+			if #shown >= MAX_SHOW then break end
+		end
+	end
+	-- shown เรียงใหม่→เก่า; แสดงใหม่สุดไว้บน
+	for idx, e in ipairs(shown) do
+		local b = mk("TextButton", {
+			Size = UDim2.new(1, -8, 0, 20), LayoutOrder = idx,
+			BackgroundColor3 = (e == selected) and Color3.fromRGB(60, 80, 130) or Color3.fromRGB(28, 28, 34),
+			BorderSizePixel = 0, Text = lineOf(e), TextColor3 = Color3.fromRGB(225, 225, 235),
+			Font = Enum.Font.Code, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd, AutoButtonColor = true,
+		}, list)
+		mk("UIPadding", { PaddingLeft = UDim.new(0, 4) }, b)
+		b.MouseButton1Click:Connect(function()
+			selected = e
+			detail.Text = fullLine(e)
+			dirty = true
+		end)
+	end
+	statusL.Text = string.format("ทั้งหมด %d · แสดง %d · ซ่อน %d ชื่อ", #entries, #shown, ignoredCount())
+end
+
+task.spawn(function()
+	while not stopped do
+		task.wait(0.5)
+		if dirty then
+			dirty = false
+			local ok, err = pcall(rebuild)
+			if not ok then warn("[Spy] rebuild: " .. tostring(err)) end
+		end
+	end
+end)
+
+---------------------------------------------------------------- unload
+local function unload()
+	if stopped then return end
+	stopped = true
+	if oldNamecall then
+		pcall(function() hookmetamethod(game, "__namecall", oldNamecall) end)
+	end
+	pcall(function() sg:Destroy() end)
+	getgenv().SpyStop = nil
+end
+getgenv().SpyStop = unload
+closeB.MouseButton1Click:Connect(unload)
+
+print("[Spy] เริ่มแล้ว — ปุ่ม X หรือ getgenv().SpyStop() เพื่อปิด")
