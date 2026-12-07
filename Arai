@@ -1,0 +1,143 @@
+-- Luau | dump_reelsim.lua | Delta Executor (Roblox client) | dump ReelSim/CastRules + client minigame scripts → workspace/AutoFish_dump.txt
+-- รันตอนอยู่ในเกม ถือเบ็ดไว้ในมือ (บางเกมเก็บสคริปต์มินิเกมไว้ใน Tool)
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local MODULES = { "ReelSim", "CastRules", "FightFeel", "FishMath", "ClientIntegrity" }
+local SCRIPT_HINTS = { "fish", "reel", "minigame", "rod", "cast", "bobber" }
+local OUT_FILE = "AutoFish_dump.txt"
+
+local out = {}
+local function emit(s) out[#out + 1] = s end
+
+local function tryDecompile(inst)
+    if type(decompile) ~= "function" then return nil, "executor ไม่มี decompile()" end
+    local ok, src = pcall(decompile, inst)
+    if ok and type(src) == "string" and #src > 0 then return src end
+    return nil, tostring(src)
+end
+
+-- constants ของฟังก์ชัน = เลขเวทมนตร์ (tick rate, gravity, ขนาดโซน) แม้ decompile พัง
+local function constantsOf(f)
+    if not (debug.getconstants) then return nil end
+    local ok, c = pcall(debug.getconstants, f)
+    if not ok or type(c) ~= "table" then return nil end
+    local parts = {}
+    for _, v in pairs(c) do
+        local t = type(v)
+        if t == "number" or t == "string" or t == "boolean" then
+            parts[#parts + 1] = (t == "string") and ("%q"):format(v) or tostring(v)
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+local function describe(v, indent, depth, seen)
+    local t = type(v)
+    if t == "function" then
+        local name, nparams, vararg = "", "?", false
+        pcall(function() name, nparams, vararg = debug.info(v, "na") end)
+        local sig = ("function %s(%s%s)"):format(name or "", tostring(nparams), vararg and ", ..." or "")
+        if depth <= 2 then
+            local consts = constantsOf(v)
+            if consts and #consts > 0 then
+                sig = sig .. "\n" .. indent .. "    consts: " .. consts
+            end
+        end
+        return sig
+    elseif t == "table" then
+        if seen[v] then return "<cycle>" end
+        if depth > 5 then return "{...}" end
+        seen[v] = true
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        local parts = { "{" }
+        for _, k in ipairs(keys) do
+            parts[#parts + 1] = indent .. "  " .. tostring(k) .. " = " .. describe(v[k], indent .. "  ", depth + 1, seen)
+        end
+        parts[#parts + 1] = indent .. "}"
+        return table.concat(parts, "\n")
+    elseif t == "string" then
+        return ("%q"):format(v)
+    end
+    return tostring(v)
+end
+
+local function dumpScript(inst, withRequire)
+    emit(("\n==================== %s [%s] ===================="):format(inst:GetFullName(), inst.ClassName))
+
+    local src, err = tryDecompile(inst)
+    if src then
+        emit("-- [source]")
+        emit(src)
+    else
+        emit("-- [source] ไม่ได้: " .. tostring(err))
+    end
+
+    if withRequire and inst:IsA("ModuleScript") then
+        local ok, mod = pcall(require, inst)
+        emit("-- [require] " .. (ok and "ok" or ("fail: " .. tostring(mod))))
+        if ok then
+            emit(describe(mod, "", 0, {}))
+        end
+    end
+end
+
+-- 1. shared modules ตามชื่อ
+local dumped = {}
+for _, name in ipairs(MODULES) do
+    local inst = ReplicatedStorage:FindFirstChild(name, true)
+    if inst and inst:IsA("ModuleScript") then
+        dumped[inst] = true
+        dumpScript(inst, true)
+    else
+        emit(("\n==================== %s: ไม่พบใน ReplicatedStorage ===================="):format(name))
+    end
+end
+
+-- 2. สคริปต์ฝั่ง client ที่น่าจะคุมมินิเกม (ตัวที่เรียก MinigameResult จริง)
+local candidates = {}
+local function consider(inst)
+    if dumped[inst] or candidates[inst] then return end
+    if not (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then return end
+    local low = inst.Name:lower()
+    for _, h in ipairs(SCRIPT_HINTS) do
+        if low:find(h, 1, true) then
+            candidates[inst] = true
+            return
+        end
+    end
+end
+
+local roots = {
+    ReplicatedStorage,
+    LocalPlayer:FindFirstChild("PlayerScripts"),
+    LocalPlayer:FindFirstChild("PlayerGui"),
+    LocalPlayer:FindFirstChild("Backpack"),
+    LocalPlayer.Character,
+}
+for _, root in ipairs(roots) do
+    if root then
+        for _, d in ipairs(root:GetDescendants()) do consider(d) end
+    end
+end
+if getloadedmodules then
+    for _, m in ipairs(getloadedmodules()) do consider(m) end
+end
+
+local count = 0
+for inst in pairs(candidates) do
+    count += 1
+    dumpScript(inst, false)   -- ไม่ require สคริปต์ client — กัน side effect
+end
+
+local text = table.concat(out, "\n")
+if writefile then
+    writefile(OUT_FILE, text)
+    print(("[dump] เขียน %s แล้ว — %d shared + %d client scripts, %d bytes"):format(OUT_FILE, #MODULES, count, #text))
+else
+    print(text)
+    warn("[dump] ไม่มี writefile() — ก็อปจาก console แทน")
+end
