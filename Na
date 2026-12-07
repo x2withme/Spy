@@ -1,30 +1,117 @@
--- Remote Spy GUI (อ่านอย่างเดียว) — ดักการเรียก FireServer / InvokeServer ที่เกมส่งเอง
--- ไม่แก้อาร์กิวเมนต์ ไม่บล็อก ไม่ส่ง remote เพิ่ม แค่จดและแสดงในหน้าต่าง
--- ปุ่ม: เปิด/หยุด · ล้าง · คัดลอกทั้งหมด · บันทึกไฟล์ · ช่องกรองชื่อ
---       แตะบรรทัดเพื่อดูรายละเอียด → ซ่อน remote นี้ / คัดลอกบรรทัด / ล้างรายการซ่อน
--- ไฟล์ที่บันทึก: RemoteSpy_<UserId>.txt  |  หยุดสคริปต์: ปุ่ม X หรือ getgenv().SpyStop()
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
 
-if getgenv().SpyStop then pcall(getgenv().SpyStop) end
+local clip = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+local hasWrite = (type(writefile) == "function")
+local LOG_FILE = "SafeFishLog.txt"
 
-local cfg = getgenv().SpyConfig or {}
-local MAX_DEPTH = cfg.MaxDepth or 4
-local DEDUP_SEC = cfg.DedupSeconds or 0.5
-local MAX_KEEP = cfg.MaxKeep or 1500   -- เก็บในหน่วยความจำสูงสุดกี่รายการ
-local MAX_SHOW = 80                    -- แสดงในหน้าต่างล่าสุดกี่รายการ
+local IGNORE = {
+    Look = true,
+    ClientReport = true,
+    PerfReport = true,
+    PerfLog = true,
+    SoundFail = true,
+    ErrTrace = true,
+    SetWalking = true,
+    VehicleControl = true,
+    BoardSync = true,
+    StateChanged = true,
+}
 
-local Players = game:GetService("Players")
-local UIS = game:GetService("UserInputService")
-local lp = Players.LocalPlayer
-local FILE = "RemoteSpy_" .. tostring(lp and lp.UserId or 0) .. ".txt"
+local logs = {}
 
-local ignoreSet = {}
-for _, n in ipairs(cfg.Ignore or {}) do ignoreSet[n] = true end
+local function notify(msg)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "SafeFishSpy",
+            Text = msg,
+            Duration = 4,
+        })
+    end)
+end
 
-local entries = {}      -- { t, name, method, args, path, count }
-local running = true    -- สวิตช์ เปิด/หยุด จด
-local stopped = false   -- ปิดสคริปต์ทั้งหมด
-local filterText = ""
-local selected = nil
+local function ser(v, d)
+    d = d or 0
+    if d > 3 then return "{...}" end
+    local t = typeof(v)
+    if t == "string" then
+        return string.format("%q", v)
+    elseif t == "Vector3" then
+        return string.format("Vector3.new(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return string.format("CFrame.new(%.2f, %.2f, %.2f)", p.X, p.Y, p.Z)
+    elseif t == "Instance" then
+        return v:GetFullName()
+    elseif t == "table" then
+        local out, c = {}, 0
+        for k, val in pairs(v) do
+            c = c + 1
+            if c > 25 then
+                table.insert(out, "...")
+                break
+            end
+            table.insert(out, tostring(k) .. "=" .. ser(val, d + 1))
+        end
+        return "{" .. table.concat(out, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function saveLine(line)
+    table.insert(logs, line)
+    task.spawn(function()
+        local full = table.concat(logs, "\n")
+        if hasWrite then pcall(writefile, LOG_FILE, full) end
+        if clip then pcall(clip, full) end
+    end)
+end
+
+local function formatCall(prefix, name, ...)
+    local n = select("#", ...)
+    local args = {...}
+    local parts = {}
+    for i = 1, n do
+        parts[i] = ser(args[i], 0)
+    end
+    return string.format("[%s] %s %s(%s)", os.date("%H:%M:%S"), prefix, name, table.concat(parts, ", "))
+end
+
+-- 1. ดักสัญญาณขาเข้าจากเซิร์ฟเวอร์ (ตอนปลากินเบ็ด / มินิเกม)
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+if remotes then
+    for _, evName in ipairs({"FishingEvent", "FishCharge", "AutoFishFight", "GreatCatchNews"}) do
+        local ev = remotes:FindFirstChild(evName)
+        if ev and ev:IsA("RemoteEvent") then
+            ev.OnClientEvent:Connect(function(...)
+                saveLine(formatCall("[S->C]", evName, ...))
+            end)
+        end
+    end
+end
+
+-- 2. ดักคำสั่งขาออกแบบ Tail-Call (ไม่ยุ่งกับค่า Return แอนิเมชันไม่ค้าง)
+local ok, err = pcall(function()
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        if not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
+            if typeof(self) == "Instance" then
+                local cls = self.ClassName
+                if (cls == "RemoteEvent" or cls == "RemoteFunction") and not IGNORE[self.Name] then
+                    saveLine(formatCall("[C->S]", self.Name .. ":" .. method, ...))
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end))
+end)
+
+if ok then
+    notify("พร้อมดักแล้ว! ลองตกปลา+ขายปลา 1 รอบได้เลย")
+else
+    notify("Hook ไม่ผ่าน: " .. tostring(err))
+end
 local dirty = true
 
 ---------------------------------------------------------------- serialize
