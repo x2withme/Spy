@@ -1,0 +1,182 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+local CoreGui = game:GetService("CoreGui")
+
+local clip = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+local env = (getgenv and getgenv()) or _G
+
+local IGNORE = {
+    Look = true,
+    ClientReport = true,
+    PerfReport = true,
+    PerfLog = true,
+    SoundFail = true,
+    ErrTrace = true,
+    SetWalking = true,
+    VehicleControl = true,
+    BoardSync = true,
+    StateChanged = true,
+}
+
+local logs = {}
+env._FishLogs = logs
+_G._FishLogs = logs
+
+local function notify(msg)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "SafeFishSpy",
+            Text = msg,
+            Duration = 4,
+        })
+    end)
+end
+
+local copyBtn
+
+local function copyAll()
+    if #logs == 0 then
+        notify("ยังไม่มี Log ให้คัดลอก")
+        return
+    end
+    local full = table.concat(logs, "\n")
+    if clip then
+        pcall(clip, full)
+        notify("คัดลอกลงคลิปบอร์ดแล้ว (" .. tostring(#logs) .. " บรรทัด)")
+    else
+        notify("ไม่พบฟังก์ชัน setclipboard")
+    end
+end
+
+local function ser(v, d)
+    d = d or 0
+    if d > 3 then return "{...}" end
+    local t = typeof(v)
+    if t == "string" then
+        return string.format("%q", v)
+    elseif t == "Vector3" then
+        return string.format("Vector3.new(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return string.format("CFrame.new(%.2f, %.2f, %.2f)", p.X, p.Y, p.Z)
+    elseif t == "Instance" then
+        return v:GetFullName()
+    elseif t == "table" then
+        local out, c = {}, 0
+        for k, val in pairs(v) do
+            c = c + 1
+            if c > 25 then
+                table.insert(out, "...")
+                break
+            end
+            table.insert(out, tostring(k) .. "=" .. ser(val, d + 1))
+        end
+        return "{" .. table.concat(out, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function saveLine(line)
+    table.insert(logs, line)
+    if copyBtn then
+        pcall(function()
+            copyBtn.Text = "Copy Log (" .. tostring(#logs) .. ")"
+        end)
+    end
+end
+env._SafeFishSave = saveLine
+
+local function formatCall(prefix, name, ...)
+    local n = select("#", ...)
+    local args = {...}
+    local parts = {}
+    for i = 1, n do
+        parts[i] = ser(args[i], 0)
+    end
+    return string.format("[%s] %s %s(%s)", os.date("%H:%M:%S"), prefix, name, table.concat(parts, ", "))
+end
+
+-- ปุ่มกดคัดลอกทีเดียว (วางใน gethui/CoreGui เพื่อหลบตัวตรวจจับ UI)
+pcall(function()
+    local parent = (gethui and gethui()) or CoreGui
+    local old = parent:FindFirstChild("SafeFishSpyUI")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "SafeFishSpyUI"
+    sg.ResetOnSpawn = false
+    sg.Parent = parent
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 140, 0, 34)
+    btn.Position = UDim2.new(0.5, -70, 0, 12)
+    btn.BackgroundColor3 = Color3.fromRGB(30, 140, 90)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.Text = "Copy Log (0)"
+    btn.Active = true
+    btn.Draggable = true
+    btn.Parent = sg
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+    btn.MouseButton1Click:Connect(copyAll)
+    copyBtn = btn
+end)
+
+-- สำรอง: พิมพ์ /copy ในแชตเพื่อคัดลอกทั้งหมด หรือ /clear เพื่อล้าง
+pcall(function()
+    Players.LocalPlayer.Chatted:Connect(function(msg)
+        if msg == "/copy" then
+            copyAll()
+        elseif msg == "/clear" then
+            for i = #logs, 1, -1 do logs[i] = nil end
+            if copyBtn then copyBtn.Text = "Copy Log (0)" end
+            notify("ล้าง Log แล้ว")
+        end
+    end)
+end)
+
+-- 1. ดักสัญญาณขาเข้าจากเซิร์ฟเวอร์
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+if remotes then
+    for _, evName in ipairs({"FishingEvent", "FishCharge", "AutoFishFight", "GreatCatchNews"}) do
+        local ev = remotes:FindFirstChild(evName)
+        if ev and ev:IsA("RemoteEvent") then
+            ev.OnClientEvent:Connect(function(...)
+                if env._SafeFishSave then
+                    env._SafeFishSave(formatCall("[S->C]", evName, ...))
+                end
+            end)
+        end
+    end
+end
+
+-- 2. ดักคำสั่งขาออกแบบ Tail-Call
+if not env._SafeFishHooked then
+    env._SafeFishHooked = true
+    local ok, err = pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
+                if typeof(self) == "Instance" then
+                    local cls = self.ClassName
+                    if (cls == "RemoteEvent" or cls == "RemoteFunction") and not IGNORE[self.Name] then
+                        if env._SafeFishSave then
+                            env._SafeFishSave(formatCall("[C->S]", self.Name .. ":" .. method, ...))
+                        end
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end))
+    end)
+    if not ok then
+        notify("Hook ไม่ผ่าน: " .. tostring(err))
+        return
+    end
+end
+
+notify("เริ่มดักแล้ว! ตกปลาให้จบแล้วกดปุ่ม Copy Log")
